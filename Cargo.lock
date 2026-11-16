@@ -38,6 +38,7 @@ dependencies = [
  "parking_lot",
  "png",
  "quick-xml",
+ "socket2",
  "thiserror",
  "tokio",
  "tower",

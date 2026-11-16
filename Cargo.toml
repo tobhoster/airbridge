@@ -22,6 +22,9 @@ mozjpeg = "0.10.13"
 parking_lot = "0.12.5"
 png = "0.18.1"
 quick-xml = "0.31"
+# Already in the tree (mdns-sd, tokio): binds UDP 5353 the way mdns-sd does,
+# to detect a responder that holds the port exclusively.
+socket2 = { version = "0.6.5", features = ["all"] }
 thiserror = "2.0.21"
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "process", "io-util"] }
 tower = { version = "0.5.3", features = ["util"] }

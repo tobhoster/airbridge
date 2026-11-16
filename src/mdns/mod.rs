@@ -62,6 +62,11 @@ pub enum MdnsEvent {
 pub enum MdnsError {
     #[error("mdns responder: {0}")]
     Responder(String),
+    /// Another responder holds UDP 5353 exclusively: mDNS cannot work here.
+    #[error(
+        "UDP port 5353 is held exclusively by another mDNS responder on this host (avahi-daemon with disallow-other-stacks=yes, which TrueNAS sets), so airbridge could neither find nor announce devices here; run airbridge on another host or VM, or turn that responder off (README: Pitfalls)"
+    )]
+    PortHeld,
 }
 
 pub trait Mdns: Send + Sync + 'static {

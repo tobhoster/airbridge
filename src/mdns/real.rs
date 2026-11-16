@@ -3,13 +3,16 @@
 
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use mdns_sd::{DaemonEvent, DaemonStatus, IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
 use tokio::sync::mpsc;
 
 use super::{Mdns, MdnsError, MdnsEvent, Resolved, ServiceSpec};
+
+const MDNS_PORT: u16 = 5353;
 
 pub struct RealMdns {
     daemon: ServiceDaemon,
@@ -30,10 +33,30 @@ fn strip_domain(ty_domain: &str) -> String {
         .to_owned()
 }
 
+/// mdns-sd binds UDP 5353 with SO_REUSEADDR and SO_REUSEPORT; when that
+/// fails it logs at debug level only and runs deaf. A responder that holds
+/// the port exclusively (avahi-daemon with `disallow-other-stacks=yes`, which
+/// TrueNAS sets) does that. Binding the same way first makes it an error.
+fn check_port_shareable(port: u16) -> Result<(), MdnsError> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(err)?;
+    sock.set_reuse_address(true).map_err(err)?;
+    // Best effort, as in mdns-sd: a kernel without SO_REUSEPORT still shares
+    // the port through SO_REUSEADDR.
+    #[cfg(unix)]
+    let _ = sock.set_reuse_port(true);
+    match sock.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into()) {
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => Err(MdnsError::PortHeld),
+        // Any other failure is mdns-sd's to meet and report.
+        _ => Ok(()),
+    }
+}
+
 impl RealMdns {
     /// `host_label` becomes `<host_label>.local.`; pick one that no other
     /// responder on the host uses (avahi may already own the plain host name).
     pub fn start(host_label: &str) -> Result<Self, MdnsError> {
+        check_port_shareable(MDNS_PORT)?;
         let daemon = ServiceDaemon::new().map_err(err)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let monitor = daemon.monitor().map_err(err)?;
@@ -174,5 +197,35 @@ impl Mdns for RealMdns {
             .ok()
             .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
             .is_some_and(|s| matches!(s, DaemonStatus::Running))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+
+    #[test]
+    fn exclusive_holder_of_the_port_is_an_error_a_sharing_one_is_not() {
+        // Like avahi-daemon with disallow-other-stacks=yes: no SO_REUSEADDR.
+        let exclusive = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = exclusive.local_addr().unwrap().port();
+        assert!(matches!(
+            check_port_shareable(port),
+            Err(MdnsError::PortHeld)
+        ));
+        drop(exclusive);
+        // Like avahi-daemon's default: the port is shared.
+        let shared = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        shared.set_reuse_address(true).unwrap();
+        shared
+            .bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())
+            .unwrap();
+        assert!(check_port_shareable(port).is_ok());
     }
 }
