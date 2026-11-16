@@ -294,7 +294,7 @@ impl Shared {
         };
         let mut rows = Vec::new();
         for t in &plan.printers {
-            match spooler.driver_for(&t.device_id) {
+            match discovery::cups::choose_driver(spooler.as_ref(), t) {
                 Ok(Some(driver)) => {
                     if let Err(e) = spooler.ensure_queue(t, &driver, &self.cfg.location) {
                         tracing::warn!(queue = %t.queue, error = %e, "cannot create print queue");

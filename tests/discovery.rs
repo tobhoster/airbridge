@@ -301,6 +301,46 @@ async fn no_print_exclusion_is_honoured() {
 }
 
 #[tokio::test]
+async fn color_laser_without_a_model_driver_prints_through_generic_pcl6() {
+    // The Brother MFC-9340CDW a user reported: Debian has no model driver for
+    // it, so it stayed unbridged with "no CUPS driver matches".
+    let net = FakeNet::new();
+    net.announce(
+        "BRN3C2AF4000001.local.",
+        spec(
+            "Brother MFC-9340CDW",
+            "_pdl-datastream._tcp",
+            9100,
+            &[
+                ("ty", "Brother MFC-9340CDW"),
+                ("usb_MFG", "Brother"),
+                ("usb_MDL", "MFC-9340CDW"),
+                ("usb_CMD", "PJL,PCL,PCLXL,URF"),
+                ("Color", "T"),
+            ],
+        ),
+        vec![IpAddr::V4(Ipv4Addr::new(192, 168, 68, 95))],
+    );
+    let spooler = Arc::new(FakeSpooler::default());
+    let h = start(Opts {
+        net,
+        spooler: Some(spooler.clone()),
+        ..Default::default()
+    })
+    .await;
+    wait_until(Duration::from_secs(2), || {
+        h.net.published("_ipp._tcp").iter().any(|(name, host, _)| {
+            host.starts_with("airbridge") && name.starts_with("Brother MFC-9340CDW")
+        })
+    })
+    .await;
+    let created = spooler.created.lock().clone();
+    assert_eq!(created.len(), 1, "{created:?}");
+    assert_eq!(created[0].0.uri, "socket://192.168.68.95:9100");
+    assert_eq!(created[0].1, "lsb/usr/cupsfilters/pxlcolor.ppd");
+}
+
+#[tokio::test]
 async fn mdns_name_conflict_renames_instead_of_crashing() {
     let net = FakeNet::new();
     net.announce(
@@ -335,9 +375,15 @@ struct FakeSpooler {
 }
 
 impl Spooler for FakeSpooler {
+    /// CUPS with hpcups and the generic drivers: only HP has a model driver.
     fn driver_for(&self, device_id: &str) -> Result<Option<String>, SpoolError> {
-        Ok((!device_id.starts_with("MFG:;"))
+        Ok(device_id
+            .starts_with("MFG:Hewlett-Packard;")
             .then(|| "drv:///hpcups.drv/hp-laserjet_p2055dn.ppd".to_owned()))
+    }
+
+    fn has_driver(&self, ppd: &str) -> Result<bool, SpoolError> {
+        Ok(ppd.starts_with("lsb/usr/cupsfilters/") || ppd.starts_with("drv:///sample.drv/"))
     }
 
     fn ensure_queue(

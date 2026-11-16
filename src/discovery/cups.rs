@@ -25,8 +25,10 @@ pub struct QueueInfo {
 }
 
 pub trait Spooler: Send + Sync + 'static {
-    /// Best driver (PPD name) for an IEEE-1284 device id, if any.
+    /// Best model driver (PPD name) for an IEEE-1284 device id, if any.
     fn driver_for(&self, device_id: &str) -> Result<Option<String>, SpoolError>;
+    /// CUPS has this driver (PPD name).
+    fn has_driver(&self, ppd: &str) -> Result<bool, SpoolError>;
     /// Create the queue, or update its URI when the device moved.
     fn ensure_queue(
         &self,
@@ -75,6 +77,58 @@ pub fn airprint_txt(q: &QueueInfo, host: &str, note: &str, uuid: &str) -> Vec<(S
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
     .collect()
+}
+
+/// Generic drivers for the languages in a device id's command set, best
+/// first, in system-config-printer's order: PostScript, PCL 6, PCL 5. Brother's
+/// colour lasers have no model driver in Debian (the MFC-9340CDW announces
+/// `CMD:PJL,PCL,PCLXL,URF`) but print PCL 6.
+pub fn generic_drivers(device_id: &str, color: bool) -> Vec<&'static str> {
+    let cmd = device_id
+        .split(';')
+        .find_map(|field| {
+            let (key, value) = field.split_once(':')?;
+            let key = key.trim();
+            (key.eq_ignore_ascii_case("CMD") || key.eq_ignore_ascii_case("COMMAND SET"))
+                .then_some(value)
+        })
+        .unwrap_or("");
+    let speaks = |names: &[&str]| {
+        cmd.split(',')
+            .any(|lang| names.iter().any(|n| n.eq_ignore_ascii_case(lang.trim())))
+    };
+    let mut drivers = Vec::new();
+    if speaks(&["POSTSCRIPT", "POSTSCRIPT2", "PS", "BRSCRIPT"]) {
+        drivers.push("drv:///sample.drv/generic.ppd");
+    }
+    if speaks(&["PCLXL", "PCL6", "PCL-XL"]) {
+        drivers.push(if color {
+            "lsb/usr/cupsfilters/pxlcolor.ppd"
+        } else {
+            "lsb/usr/cupsfilters/pxlmono.ppd"
+        });
+    }
+    if speaks(&["PCL", "PCL5", "PCL5E", "PCL5C"]) {
+        drivers.push("drv:///sample.drv/generpcl.ppd");
+    }
+    drivers
+}
+
+/// The printer's model driver, else the first installed generic driver for
+/// a language it speaks.
+pub fn choose_driver(
+    spooler: &dyn Spooler,
+    target: &PrinterTarget,
+) -> Result<Option<String>, SpoolError> {
+    if let Some(driver) = spooler.driver_for(&target.device_id)? {
+        return Ok(Some(driver));
+    }
+    for driver in generic_drivers(&target.device_id, target.color) {
+        if spooler.has_driver(driver)? {
+            return Ok(Some(driver.to_owned()));
+        }
+    }
+    Ok(None)
 }
 
 pub struct CupsCli;
@@ -128,8 +182,19 @@ pub fn parse_options(text: &str) -> (bool, bool) {
 
 impl Spooler for CupsCli {
     fn driver_for(&self, device_id: &str) -> Result<Option<String>, SpoolError> {
-        let out = run("lpinfo", &["--device-id", device_id, "-m"]).unwrap_or_default();
-        Ok(pick_driver(&out))
+        match run("lpinfo", &["--device-id", device_id, "-m"]) {
+            Ok(out) => Ok(pick_driver(&out)),
+            // lpinfo's whole answer when no PPD matches; any other failure
+            // (cupsd not up yet) must not pass for "no model driver".
+            Err(SpoolError::Command(e)) if e.contains("client-error-not-found") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn has_driver(&self, ppd: &str) -> Result<bool, SpoolError> {
+        Ok(run("lpinfo", &["-m"])?
+            .lines()
+            .any(|l| l.split_whitespace().next() == Some(ppd)))
     }
 
     fn ensure_queue(
@@ -204,5 +269,47 @@ impl Spooler for CupsCli {
             });
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generic_driver_follows_the_printer_language() {
+        const PXL_COLOR: &str = "lsb/usr/cupsfilters/pxlcolor.ppd";
+        const PXL_MONO: &str = "lsb/usr/cupsfilters/pxlmono.ppd";
+        const PCL: &str = "drv:///sample.drv/generpcl.ppd";
+        const PS: &str = "drv:///sample.drv/generic.ppd";
+        let cases: [(&str, bool, &[&str]); 5] = [
+            // A user's status page; announced with Color=T.
+            (
+                "MFG:Brother;MDL:MFC-9340CDW;CMD:PJL,PCL,PCLXL,URF;",
+                true,
+                &[PXL_COLOR, PCL],
+            ),
+            (
+                "MFG:Dell;MDL:MFP E514dw;CMD:PJL,PCL,PCLXL,URF;",
+                false,
+                &[PXL_MONO, PCL],
+            ),
+            // PostScript first, as system-config-printer picks.
+            (
+                "MFG:Hewlett-Packard;MDL:HP LaserJet P2055dn;CMD:PJL,PCL,POSTSCRIPT;",
+                false,
+                &[PS, PCL],
+            ),
+            // Inkjet raster languages: nothing generic prints them.
+            (
+                "MFG:Canon;CMD:BJL,BJRaster3,BSCCe,NCCe,IVEC,IVECPLI;MDL:MG5700 series;",
+                true,
+                &[],
+            ),
+            ("MFG:;MDL:;CMD:;", false, &[]),
+        ];
+        for (device_id, color, want) in cases {
+            assert_eq!(generic_drivers(device_id, color), want, "{device_id}");
+        }
     }
 }

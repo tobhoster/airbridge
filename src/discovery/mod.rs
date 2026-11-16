@@ -89,6 +89,8 @@ pub struct PrinterTarget {
     pub display: String,
     pub uri: String,
     pub device_id: String,
+    /// Announced as a color printer (Bonjour TXT `Color=T`).
+    pub color: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -256,6 +258,7 @@ pub fn plan(
                     display: display.clone(),
                     uri,
                     device_id,
+                    color: txt("color").is_some_and(|c| c.eq_ignore_ascii_case("T")),
                 });
             } else {
                 plan.skipped
