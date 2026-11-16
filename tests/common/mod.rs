@@ -231,6 +231,8 @@ impl Harness {
 
 pub struct Ticket<'a> {
     pub source: &'a str,
+    /// `<scan:Duplex>`; omitted when `None`.
+    pub duplex: Option<bool>,
     pub color: &'a str,
     pub resolution: u32,
     pub format: &'a str,
@@ -242,6 +244,7 @@ impl Default for Ticket<'_> {
     fn default() -> Self {
         Self {
             source: "Platen",
+            duplex: None,
             color: "RGB24",
             resolution: 150,
             format: "image/jpeg",
@@ -257,8 +260,11 @@ impl Ticket<'_> {
                 "<pwg:ScanRegions><pwg:ScanRegion><pwg:Height>{h}</pwg:Height><pwg:Width>{w}</pwg:Width><pwg:XOffset>{x}</pwg:XOffset><pwg:YOffset>{y}</pwg:YOffset><pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits></pwg:ScanRegion></pwg:ScanRegions>"
             )
         });
+        let duplex = self
+            .duplex
+            .map_or_else(String::new, |d| format!("<scan:Duplex>{d}</scan:Duplex>"));
         format!(
-            "<?xml version='1.0' encoding='UTF-8'?><scan:ScanSettings xmlns:scan='http://schemas.hp.com/imaging/escl/2011/05/03' xmlns:pwg='http://www.pwg.org/schemas/2010/12/sm'><pwg:Version>2.0</pwg:Version>{region}<pwg:InputSource>{}</pwg:InputSource><scan:ColorMode>{}</scan:ColorMode><scan:XResolution>{r}</scan:XResolution><scan:YResolution>{r}</scan:YResolution><pwg:DocumentFormat>{}</pwg:DocumentFormat></scan:ScanSettings>",
+            "<?xml version='1.0' encoding='UTF-8'?><scan:ScanSettings xmlns:scan='http://schemas.hp.com/imaging/escl/2011/05/03' xmlns:pwg='http://www.pwg.org/schemas/2010/12/sm'><pwg:Version>2.0</pwg:Version>{region}<pwg:InputSource>{}</pwg:InputSource>{duplex}<scan:ColorMode>{}</scan:ColorMode><scan:XResolution>{r}</scan:XResolution><scan:YResolution>{r}</scan:YResolution><pwg:DocumentFormat>{}</pwg:DocumentFormat></scan:ScanSettings>",
             self.source,
             self.color,
             self.format,

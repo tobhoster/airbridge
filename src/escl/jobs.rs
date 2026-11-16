@@ -232,6 +232,7 @@ impl ScannerService {
             job = %id,
             client,
             source = ?p.source,
+            duplex = p.duplex,
             color = p.color.escl(),
             dpi = p.resolution,
             region = ?p.region,

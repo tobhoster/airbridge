@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use airbridge::backend::Backend;
@@ -180,6 +181,66 @@ async fn feeder_multi_page_then_404() {
     );
     assert!(status.contains("<pwg:JobState>Completed</pwg:JobState>"));
     wait_until(Duration::from_secs(1), || h.backend.open_handles() == 0).await;
+}
+
+#[tokio::test]
+async fn duplex_feeder_is_offered_and_scans_both_sides() {
+    const DUPLEX: &str = "Automatic Document Feeder(left aligned,Duplex)";
+    let h = start(Opts {
+        devices: vec![FakeDevice::brother_duplex_adf("fake:mfc", "MFC-9340CDW")],
+        ..Default::default()
+    })
+    .await;
+    // Image Capture shows its duplex switch only with the AdfOption.
+    let caps = h.get("/eSCL/ScannerCapabilities").await.text();
+    assert!(caps.contains("<scan:AdfDuplexInputCaps>"), "{caps}");
+    assert!(
+        caps.contains("<scan:AdfOption>Duplex</scan:AdfOption>"),
+        "{caps}"
+    );
+    wait_until(Duration::from_secs(2), || {
+        !h.net.published("_uscan._tcp").is_empty()
+    })
+    .await;
+    let (name, _, _) = &h.net.published("_uscan._tcp")[0];
+    let txt: BTreeMap<_, _> = h.net.spec(name).unwrap().txt.into_iter().collect();
+    assert_eq!(txt["duplex"], "T");
+
+    // One sheet: front and back, then the feeder is empty.
+    h.backend.update(|b| {
+        b.adf_pages = 2;
+        b.unknown_lines = true;
+    });
+    let feeder = |duplex| {
+        Ticket {
+            source: "Feeder",
+            duplex: Some(duplex),
+            format: "image/png",
+            ..Default::default()
+        }
+        .xml()
+    };
+    let job = h.create_job(&feeder(true)).await;
+    for side in 1..=2 {
+        let r = h.get(&format!("{job}/NextDocument")).await;
+        assert_eq!(r.status, StatusCode::OK, "side {side}");
+    }
+    assert_eq!(
+        h.get(&format!("{job}/NextDocument")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let started = h.backend.started_sources();
+    assert!(started.iter().all(|s| s == DUPLEX), "{started:?}");
+
+    // Duplex off scans one side through the simplex source.
+    h.backend.update(|b| b.adf_pages = 1);
+    let job = h.create_job(&feeder(false)).await;
+    let r = h.get(&format!("{job}/NextDocument")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        h.backend.started_sources().last().map(String::as_str),
+        Some("Automatic Document Feeder(left aligned)")
+    );
 }
 
 #[tokio::test]

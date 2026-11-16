@@ -20,6 +20,8 @@ pub enum TicketError {
     InputSource(String),
     #[error("unsupported color mode {0:?}")]
     ColorMode(String),
+    #[error("duplex scanning is not supported")]
+    Duplex,
     #[error("unsupported resolution {0}x{1}")]
     Resolution(u32, u32),
     #[error("unsupported document format {0:?}")]
@@ -32,6 +34,7 @@ pub enum TicketError {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RawTicket {
     pub input_source: Option<String>,
+    pub duplex: Option<String>,
     pub color_mode: Option<String>,
     pub x_resolution: Option<String>,
     pub y_resolution: Option<String>,
@@ -127,6 +130,7 @@ pub fn parse(body: &[u8]) -> Result<RawTicket, TicketError> {
                         raw.region.get_or_insert_default().units = value
                     }
                     (Some(b"InputSource"), _) => raw.input_source = value,
+                    (Some(b"Duplex"), _) => raw.duplex = value,
                     (Some(b"ColorMode"), _) => raw.color_mode = value,
                     (Some(b"XResolution"), _) => raw.x_resolution = value,
                     (Some(b"YResolution"), _) => raw.y_resolution = value,
@@ -165,6 +169,23 @@ pub fn validate(raw: &RawTicket, p: &Profile) -> Result<Ticket, TicketError> {
     };
     if !p.sources().any(|s| s == source) {
         return Err(TicketError::InputSource(format!("{source:?}")));
+    }
+    // xs:boolean, plus the yes/no AirSane also takes (it works with Image
+    // Capture's duplex tickets).
+    let wants_duplex = match raw.duplex.as_deref().map(str::to_ascii_lowercase) {
+        None => false,
+        Some(v) if matches!(v.as_str(), "false" | "0" | "no") => false,
+        Some(v) if matches!(v.as_str(), "true" | "1" | "yes") => true,
+        Some(other) => {
+            return Err(TicketError::Malformed(format!(
+                "Duplex is not a boolean: {other:?}"
+            )));
+        }
+    };
+    // Duplex only means something for the feeder; a platen ticket may carry it.
+    let duplex = wants_duplex && source == InputSource::Feeder;
+    if duplex && !p.duplex() {
+        return Err(TicketError::Duplex);
     }
     let modes = p.color_modes();
     let color = match raw.color_mode.as_deref() {
@@ -242,6 +263,7 @@ pub fn validate(raw: &RawTicket, p: &Profile) -> Result<Ticket, TicketError> {
     Ok(Ticket {
         page: PageRequest {
             source,
+            duplex,
             color,
             resolution: xr,
             region,

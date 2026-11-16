@@ -35,19 +35,22 @@ pub struct CapsContext<'a> {
     pub formats: &'a [&'a str],
 }
 
+/// One input's capabilities. `profile` numbers the SettingProfiles across all
+/// inputs, as AirSane does.
 fn input_caps(
     out: &mut String,
     p: &Profile,
-    profile_name: usize,
+    profile: &mut usize,
     intents: &[&str],
     formats: &[&str],
 ) {
     let _ = write!(
         out,
-        "<scan:MinWidth>0</scan:MinWidth>\n<scan:MinHeight>0</scan:MinHeight>\n<scan:MaxWidth>{w}</scan:MaxWidth>\n<scan:MaxHeight>{h}</scan:MaxHeight>\n<scan:MaxPhysicalWidth>{w}</scan:MaxPhysicalWidth>\n<scan:MaxPhysicalHeight>{h}</scan:MaxPhysicalHeight>\n<scan:MaxScanRegions>1</scan:MaxScanRegions>\n<scan:SettingProfiles>\n<scan:SettingProfile name='{profile_name}'>\n<scan:ColorModes>\n",
+        "<scan:MinWidth>0</scan:MinWidth>\n<scan:MinHeight>0</scan:MinHeight>\n<scan:MaxWidth>{w}</scan:MaxWidth>\n<scan:MaxHeight>{h}</scan:MaxHeight>\n<scan:MaxPhysicalWidth>{w}</scan:MaxPhysicalWidth>\n<scan:MaxPhysicalHeight>{h}</scan:MaxPhysicalHeight>\n<scan:MaxScanRegions>1</scan:MaxScanRegions>\n<scan:SettingProfiles>\n<scan:SettingProfile name='{profile}'>\n<scan:ColorModes>\n",
         w = p.max_width,
         h = p.max_height
     );
+    *profile += 1;
     for m in p.color_modes() {
         let _ = writeln!(out, "<scan:ColorMode>{}</scan:ColorMode>", m.escl());
     }
@@ -80,29 +83,37 @@ pub fn capabilities(p: &Profile, ctx: &CapsContext<'_>) -> String {
         uuid = ctx.uuid,
         admin = escape(ctx.admin_uri),
     );
-    for (profile, source) in p.sources().enumerate() {
+    let mut profile = 0;
+    for source in p.sources() {
         match source {
             InputSource::Platen => {
                 out.push_str("<scan:Platen>\n<scan:PlatenInputCaps>\n");
                 input_caps(
                     &mut out,
                     p,
-                    profile,
+                    &mut profile,
                     &["Preview", "TextAndGraphic", "Photo"],
                     ctx.formats,
                 );
                 out.push_str("</scan:PlatenInputCaps>\n</scan:Platen>\n");
             }
             InputSource::Feeder => {
+                let intents = ["TextAndGraphic", "Photo"];
                 out.push_str("<scan:Adf>\n<scan:AdfSimplexInputCaps>\n");
-                input_caps(
-                    &mut out,
-                    p,
-                    profile,
-                    &["TextAndGraphic", "Photo"],
-                    ctx.formats,
-                );
-                out.push_str("</scan:AdfSimplexInputCaps>\n<scan:AdfOptions>\n</scan:AdfOptions>\n</scan:Adf>\n");
+                input_caps(&mut out, p, &mut profile, &intents, ctx.formats);
+                out.push_str("</scan:AdfSimplexInputCaps>\n");
+                if p.duplex() {
+                    out.push_str("<scan:AdfDuplexInputCaps>\n");
+                    input_caps(&mut out, p, &mut profile, &intents, ctx.formats);
+                    out.push_str("</scan:AdfDuplexInputCaps>\n");
+                }
+                out.push_str("<scan:AdfOptions>\n");
+                // Image Capture offers duplex only with this option, not on
+                // AdfDuplexInputCaps alone.
+                if p.duplex() {
+                    out.push_str("<scan:AdfOption>Duplex</scan:AdfOption>\n");
+                }
+                out.push_str("</scan:AdfOptions>\n</scan:Adf>\n");
             }
         }
     }
@@ -209,7 +220,7 @@ pub fn uscan_txt(
         ("rs", rs.to_owned()),
         ("cs", cs.join(",")),
         ("is", is.join(",")),
-        ("duplex", "F".to_owned()),
+        ("duplex", if p.duplex() { "T" } else { "F" }.to_owned()),
         ("adminurl", format!("{base_url}/{rs}")),
         ("representation", format!("{base_url}/{rs}/ScannerIcon")),
     ]

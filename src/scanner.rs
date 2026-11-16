@@ -41,6 +41,9 @@ pub struct Profile {
     /// source option (single-source flatbed).
     pub platen: Option<Option<String>>,
     pub feeder: Option<Option<String>>,
+    /// SANE `source` value that scans both sides of each sheet. eSCL makes
+    /// duplex an option of the feeder, so it is only set alongside one.
+    pub adf_duplex: Option<String>,
     pub gray_mode: Option<String>,
     pub color_mode: Option<String>,
     pub resolutions: Vec<u32>,
@@ -103,14 +106,16 @@ pub fn pick_color(modes: &[String]) -> Option<String> {
         .cloned()
 }
 
-fn classify_source(name: &str) -> Option<InputSource> {
+/// What a SANE `source` value scans from, and whether it scans both sides.
+fn classify_source(name: &str) -> Option<(InputSource, bool)> {
     let l = name.to_ascii_lowercase();
     if l.contains("duplex") {
-        None
+        // brscan4 "Automatic Document Feeder(left aligned,Duplex)", hpaio "Duplex".
+        Some((InputSource::Feeder, true))
     } else if l.contains("adf") || l.contains("feeder") || l.contains("automatic document") {
-        Some(InputSource::Feeder)
+        Some((InputSource::Feeder, false))
     } else if l.contains("flatbed") || l.contains("platen") || l == "normal" {
-        Some(InputSource::Platen)
+        Some((InputSource::Platen, false))
     } else {
         None
     }
@@ -159,17 +164,26 @@ impl Profile {
             return None;
         }
         let sources = strings(find(opts, "source"));
-        let (platen, feeder) = if sources.is_empty() {
-            (Some(None), None)
+        let pick = |kind| {
+            sources
+                .iter()
+                .find(|s| classify_source(s) == Some(kind))
+                .cloned()
+        };
+        let (platen, feeder, adf_duplex) = if sources.is_empty() {
+            (Some(None), None, None)
         } else {
-            let pick = |kind| {
-                sources
-                    .iter()
-                    .find(|s| classify_source(s) == Some(kind))
-                    .cloned()
-                    .map(Some)
-            };
-            (pick(InputSource::Platen), pick(InputSource::Feeder))
+            let feeder = pick((InputSource::Feeder, false));
+            // brscan4 lists "left aligned" before "centrally aligned" for
+            // both, so the first duplex source matches the first simplex one.
+            let adf_duplex = feeder
+                .as_ref()
+                .and_then(|_| pick((InputSource::Feeder, true)));
+            (
+                pick((InputSource::Platen, false)).map(Some),
+                feeder.map(Some),
+                adf_duplex,
+            )
         };
         if platen.is_none() && feeder.is_none() {
             return None;
@@ -200,6 +214,7 @@ impl Profile {
             device,
             platen,
             feeder,
+            adf_duplex,
             gray_mode,
             color_mode,
             resolutions,
@@ -207,6 +222,11 @@ impl Profile {
             max_height,
             geometry_unit,
         })
+    }
+
+    /// The feeder can scan both sides of each sheet.
+    pub fn duplex(&self) -> bool {
+        self.adf_duplex.is_some()
     }
 
     pub fn sources(&self) -> impl Iterator<Item = InputSource> + '_ {
@@ -243,6 +263,8 @@ impl Profile {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PageRequest {
     pub source: InputSource,
+    /// Both sides of each sheet (feeder only).
+    pub duplex: bool,
     pub color: ColorMode,
     pub resolution: u32,
     /// x, y, width, height in 1/300 inch.
@@ -260,9 +282,10 @@ pub fn apply(
     session: &mut dyn Session,
     req: &PageRequest,
 ) -> Result<(), crate::backend::BackendError> {
-    let source = match req.source {
-        InputSource::Platen => profile.platen.clone().flatten(),
-        InputSource::Feeder => profile.feeder.clone().flatten(),
+    let source = match (req.source, req.duplex) {
+        (InputSource::Platen, _) => profile.platen.clone().flatten(),
+        (InputSource::Feeder, false) => profile.feeder.clone().flatten(),
+        (InputSource::Feeder, true) => profile.adf_duplex.clone(),
     };
     if let Some(source) = source {
         session.set("source", &OptValue::Str(source))?;
@@ -329,5 +352,54 @@ mod tests {
             pick_gray(&s(&["Gray[Error Diffusion]", "Color"])).as_deref(),
             Some("Gray[Error Diffusion]")
         );
+    }
+
+    fn profile_with_sources(sources: &[&str]) -> Profile {
+        let strings = |name: &str, values: &[&str]| OptDesc {
+            name: name.to_owned(),
+            ty: OptType::String,
+            unit: Unit::None,
+            constraint: Constraint::Strings(s(values)),
+            active: true,
+            settable: true,
+        };
+        let device = DeviceInfo {
+            name: "test:0".to_owned(),
+            vendor: String::new(),
+            model: String::new(),
+            kind: String::new(),
+        };
+        let opts = [
+            strings("mode", &["True Gray", "24bit Color[Fast]"]),
+            strings("source", sources),
+        ];
+        Profile::from_options(device, &opts).unwrap()
+    }
+
+    #[test]
+    fn duplex_source_pairs_with_the_simplex_feeder() {
+        // brscan4 0.4.11 for a model with a duplex ADF (e.g. MFC-9340CDW).
+        let p = profile_with_sources(&[
+            "FlatBed",
+            "Automatic Document Feeder(left aligned)",
+            "Automatic Document Feeder(left aligned,Duplex)",
+            "Automatic Document Feeder(centrally aligned)",
+            "Automatic Document Feeder(centrally aligned,Duplex)",
+        ]);
+        assert_eq!(
+            p.feeder,
+            Some(Some("Automatic Document Feeder(left aligned)".to_owned()))
+        );
+        assert_eq!(
+            p.adf_duplex.as_deref(),
+            Some("Automatic Document Feeder(left aligned,Duplex)")
+        );
+        // hpaio calls it just "Duplex".
+        let p = profile_with_sources(&["Flatbed", "ADF", "Duplex"]);
+        assert_eq!(p.feeder, Some(Some("ADF".to_owned())));
+        assert_eq!(p.adf_duplex.as_deref(), Some("Duplex"));
+        // A simplex-only feeder (the DCP-L2540DW) has no duplex.
+        let p = profile_with_sources(&["FlatBed", "Automatic Document Feeder(left aligned)"]);
+        assert!(!p.duplex());
     }
 }

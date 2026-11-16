@@ -3,6 +3,8 @@
 //! stops answering, a wedged backend), and `AIRBRIDGE_BACKEND=fake` serves it
 //! from the real binary for container smoke tests.
 
+mod devices;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -11,8 +13,9 @@ use std::time::Duration;
 
 use super::{
     Backend, BackendError, CancelHandle, Constraint, DeviceInfo, FrameFormat, FrameParams, OptDesc,
-    OptType, OptValue, Session, Unit,
+    OptValue, Session,
 };
+pub use devices::FakeDevice;
 
 /// Knobs a test flips while the server runs.
 #[derive(Clone, Debug, Default)]
@@ -41,124 +44,6 @@ pub struct Behavior {
     pub width_delta: isize,
 }
 
-#[derive(Clone, Debug)]
-pub struct FakeDevice {
-    pub info: DeviceInfo,
-    pub options: Vec<OptDesc>,
-}
-
-impl FakeDevice {
-    /// The option set brscan4 reports for a Brother DCP-L2540DW (captured from
-    /// `scanimage -A` against the Dell MFP E514dw).
-    pub fn brother_dcp_l2540dw(name: &str, model: &str) -> Self {
-        let range = |max: f64| Constraint::Range {
-            min: 0.0,
-            max,
-            quant: 0.0999908,
-        };
-        let opt = |name: &str, ty, unit, constraint, active| OptDesc {
-            name: name.to_owned(),
-            ty,
-            unit,
-            constraint,
-            active,
-            settable: true,
-        };
-        Self {
-            info: DeviceInfo {
-                name: name.to_owned(),
-                vendor: "Brother".to_owned(),
-                model: model.to_owned(),
-                kind: "DCP-L2540DW".to_owned(),
-            },
-            options: vec![
-                opt(
-                    "mode",
-                    OptType::String,
-                    Unit::None,
-                    Constraint::Strings(
-                        [
-                            "Black & White",
-                            "Gray[Error Diffusion]",
-                            "True Gray",
-                            "24bit Color[Fast]",
-                        ]
-                        .map(str::to_owned)
-                        .to_vec(),
-                    ),
-                    true,
-                ),
-                opt(
-                    "resolution",
-                    OptType::Int,
-                    Unit::Dpi,
-                    Constraint::Words(vec![
-                        100., 150., 200., 300., 400., 600., 1200., 2400., 4800., 9600.,
-                    ]),
-                    true,
-                ),
-                opt(
-                    "source",
-                    OptType::String,
-                    Unit::None,
-                    Constraint::Strings(
-                        [
-                            "FlatBed",
-                            "Automatic Document Feeder(left aligned)",
-                            "Automatic Document Feeder(centrally aligned)",
-                        ]
-                        .map(str::to_owned)
-                        .to_vec(),
-                    ),
-                    true,
-                ),
-                opt(
-                    "brightness",
-                    OptType::Int,
-                    Unit::Percent,
-                    Constraint::Range {
-                        min: -50.,
-                        max: 50.,
-                        quant: 1.,
-                    },
-                    false,
-                ),
-                opt(
-                    "contrast",
-                    OptType::Int,
-                    Unit::Percent,
-                    Constraint::Range {
-                        min: -50.,
-                        max: 50.,
-                        quant: 1.,
-                    },
-                    false,
-                ),
-                opt("tl-x", OptType::Fixed, Unit::Mm, range(211.9), true),
-                opt("tl-y", OptType::Fixed, Unit::Mm, range(355.6), true),
-                opt("br-x", OptType::Fixed, Unit::Mm, range(211.9), true),
-                opt("br-y", OptType::Fixed, Unit::Mm, range(355.6), true),
-            ],
-        }
-    }
-
-    /// A flatbed-only device whose only gray mode is plain "Gray".
-    pub fn simple_flatbed(name: &str, vendor: &str, model: &str, kind: &str) -> Self {
-        let mut dev = Self::brother_dcp_l2540dw(name, model);
-        dev.info.vendor = vendor.to_owned();
-        dev.info.kind = kind.to_owned();
-        dev.options.retain(|o| o.name != "source");
-        if let Some(mode) = dev.options.iter_mut().find(|o| o.name == "mode") {
-            mode.constraint =
-                Constraint::Strings(["Lineart", "Gray", "Color"].map(str::to_owned).to_vec());
-        }
-        if let Some(res) = dev.options.iter_mut().find(|o| o.name == "resolution") {
-            res.constraint = Constraint::Words(vec![75., 150., 300., 600.]);
-        }
-        dev
-    }
-}
-
 struct Shared {
     devices: Vec<FakeDevice>,
     behavior: Mutex<Behavior>,
@@ -168,6 +53,8 @@ struct Shared {
     /// Releases wedged reads so tests do not leak threads.
     released: Mutex<bool>,
     wake: Condvar,
+    /// The `source` value of every `start`, oldest first.
+    started: Mutex<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -186,6 +73,7 @@ impl FakeBackend {
                 reloads: AtomicUsize::new(0),
                 released: Mutex::new(false),
                 wake: Condvar::new(),
+                started: Mutex::new(Vec::new()),
             }),
             devices_override: Arc::new(Mutex::new(None)),
         }
@@ -213,6 +101,11 @@ impl FakeBackend {
 
     pub fn reload_count(&self) -> usize {
         self.shared.reloads.load(Ordering::SeqCst)
+    }
+
+    /// The SANE `source` each page was started with.
+    pub fn started_sources(&self) -> Vec<String> {
+        self.shared.started.lock().clone()
     }
 
     pub fn release_wedged(&self) {
@@ -370,6 +263,7 @@ impl Session for FakeSession {
             std::thread::sleep(behavior.start_delay);
         }
         let source = self.string("source");
+        self.shared.started.lock().push(source.clone());
         if source.contains("Document Feeder") {
             let mut b = self.shared.behavior.lock();
             if b.adf_pages == 0 {

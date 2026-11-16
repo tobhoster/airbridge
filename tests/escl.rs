@@ -182,6 +182,15 @@ async fn invalid_tickets_are_409_never_a_panic() {
             .xml(),
         ),
         (
+            "duplex on a simplex feeder",
+            Ticket {
+                source: "Feeder",
+                duplex: Some(true),
+                ..Default::default()
+            }
+            .xml(),
+        ),
+        (
             "unsupported format",
             Ticket {
                 format: "image/tiff",
