@@ -29,7 +29,7 @@ curl http://localhost:8090/healthz          # {"status":"ok",...}
 curl -s http://localhost:8090/ | grep -o '<td>[^<]*</td>' | head   # bridged scanners
 ```
 
-Then open Image Capture (or Preview → Import from Scanner) on a Mac: the scanner is listed under **Shared**. Printers appear in the normal Add Printer dialog. On a Mac, `dns-sd -B _uscan._tcp` should list the scanner. The status page is `http://<host>:8090/`.
+Then open Image Capture (or Preview → Import from Scanner) on a Mac: the scanner is listed under **Shared**; a document feeder that scans both sides offers **Duplex**. Printers appear in the normal Add Printer dialog. On a Mac, `dns-sd -B _uscan._tcp` should list the scanner. The status page is `http://<host>:8090/`.
 
 **Without Compose**, the same image runs with `docker run`:
 
@@ -94,6 +94,8 @@ Build arguments: `BRSCAN4=1` puts brscan4 in the image, `runtime` downloads it o
 - **Dell and other rebadged Brothers** need the Brother model name. The Dell MFP E514dw → DCP-L2540DW mapping is built in.
 - **Brother models that brscan4 doesn't know are skipped.** airbridge checks the model against brscan4's own list (402 models in 0.4.11) and logs `brscan4 does not support <model>`. Check yours with `docker compose exec airbridge sh -c "grep -h '\"MFC-9340CDW\"' /opt/brother/scanner/brscan4/models4/*.ini"`; no output means brscan4 can't drive it.
 - **Printers on DHCP move.** airbridge tracks devices by mDNS name, so a new IP is picked up automatically.
+- **Printers without a model driver** get a generic one for a language they announce: PostScript, else PCL 6, else PCL 5. Brother's colour lasers (e.g. the MFC-9340CDW) have no driver in the image and print through the generic PCL 6 one. A printer that speaks none of these shows `no CUPS driver matches` on the status page.
+- **Another mDNS responder that keeps UDP port 5353 to itself** stops airbridge from finding or announcing anything. TrueNAS does this: it runs avahi-daemon with `disallow-other-stacks=yes`. airbridge then exits with `UDP port 5353 is held exclusively by another mDNS responder`. Run airbridge on another host or VM, or untick mDNS in TrueNAS under Network → Global Configuration (TrueNAS then stops announcing itself, e.g. for Time Machine). A plain avahi-daemon (`disallow-other-stacks=no`, the default) shares the port and is fine.
 
 ## Troubleshooting
 
