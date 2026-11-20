@@ -244,6 +244,192 @@ async fn duplex_feeder_is_offered_and_scans_both_sides() {
 }
 
 #[tokio::test]
+async fn duplex_feeder_drains_each_side_to_eof_even_when_lines_are_announced() {
+    let h = start(Opts {
+        devices: vec![FakeDevice::brother_duplex_adf("fake:mfc", "MFC-9340CDW")],
+        ..Default::default()
+    })
+    .await;
+    // Announced params.lines (unknown_lines = false) + strict SANE 1.0 EOF check:
+    // if NextDocument #1 stopped at params.lines without consuming SANE_STATUS_EOF,
+    // NextDocument #2's sane_start() would violate the state machine.
+    h.backend.update(|b| {
+        b.adf_pages = 2;
+        b.unknown_lines = false;
+        b.require_eof_before_next_start = true;
+    });
+    let t = Ticket {
+        source: "Feeder",
+        duplex: Some(true),
+        format: "image/png",
+        resolution: 100,
+        region: Some((0, 0, 2550, 4200)),
+        ..Default::default()
+    };
+    let job = h.create_job(&t.xml()).await;
+    for side in 1..=2 {
+        let r = h.get(&format!("{job}/NextDocument")).await;
+        assert_eq!(r.status, StatusCode::OK, "side {side}");
+        // 211.9 mm clamped width (~834 px) x 355.6 mm Legal (1400 px) at 100 dpi.
+        assert_eq!(
+            decode("image/png", &r.body),
+            (834, 1400, 3, 8),
+            "side {side}"
+        );
+    }
+    assert_eq!(
+        h.get(&format!("{job}/NextDocument")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        h.backend.eof_violations(),
+        0,
+        "every feeder side must drain sane_read() to SANE_STATUS_EOF before the next sane_start()"
+    );
+    wait_until(Duration::from_secs(1), || h.backend.open_handles() == 0).await;
+}
+
+#[tokio::test]
+async fn feeder_delivers_actual_paper_length_when_shorter_or_longer_than_announced() {
+    let h = start(Opts {
+        devices: vec![FakeDevice::brother_duplex_adf("fake:mfc", "MFC-9340CDW")],
+        ..Default::default()
+    })
+    .await;
+    // Sheet shorter than br-y: backend announces Legal (1400 lines at 100 dpi)
+    // but paper sensor ends at Letter (1100 lines). Must NOT 500.
+    h.backend.update(|b| {
+        b.adf_pages = 1;
+        b.unknown_lines = false;
+        b.actual_lines = Some(1100);
+        b.require_eof_before_next_start = true;
+    });
+    let legal = Ticket {
+        source: "Feeder",
+        format: "image/png",
+        resolution: 100,
+        region: Some((0, 0, 2550, 4200)),
+        ..Default::default()
+    };
+    let job = h.create_job(&legal.xml()).await;
+    let r = h.get(&format!("{job}/NextDocument")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(decode("image/png", &r.body), (834, 1100, 3, 8));
+    assert_eq!(
+        h.get(&format!("{job}/NextDocument")).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Sheet longer than announced params.lines: backend announces 1100 lines
+    // but streams 1400 lines before EOF. Must deliver all 1400 lines and reach EOF.
+    h.backend.update(|b| {
+        b.adf_pages = 1;
+        b.unknown_lines = false;
+        b.actual_lines = Some(1400);
+        b.require_eof_before_next_start = true;
+    });
+    let letter = Ticket {
+        source: "Feeder",
+        format: "image/png",
+        resolution: 100,
+        region: Some((0, 0, 2550, 3300)),
+        ..Default::default()
+    };
+    let job = h.create_job(&letter.xml()).await;
+    let r = h.get(&format!("{job}/NextDocument")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(decode("image/png", &r.body), (834, 1400, 3, 8));
+    assert_eq!(
+        h.get(&format!("{job}/NextDocument")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(h.backend.eof_violations(), 0);
+}
+
+#[tokio::test]
+async fn letter_and_legal_tickets_are_accepted_on_brother_211_9mm_sensor() {
+    let h = start(Default::default()).await;
+    // Platen US Letter (8.5 x 11 in = 2550 x 3300): exact 850 x 1100 at 100 dpi,
+    // right optical margin padded white.
+    let platen_letter = Ticket {
+        source: "Platen",
+        format: "image/png",
+        resolution: 100,
+        region: Some((0, 0, 2550, 3300)),
+        ..Default::default()
+    };
+    let job = h.create_job(&platen_letter.xml()).await;
+    let doc = h.get(&format!("{job}/NextDocument")).await;
+    assert_eq!(doc.status, StatusCode::OK);
+    assert_eq!(decode("image/png", &doc.body), (850, 1100, 3, 8));
+
+    // Feeder US Letter (11 in) and US Legal (14 in) both get their exact height.
+    for (height_units, want_h) in [(3300u32, 1100usize), (4200, 1400)] {
+        h.backend.update(|b| b.adf_pages = 1);
+        let t = Ticket {
+            source: "Feeder",
+            format: "image/png",
+            resolution: 100,
+            region: Some((0, 0, 2550, height_units)),
+            ..Default::default()
+        };
+        let job = h.create_job(&t.xml()).await;
+        let doc = h.get(&format!("{job}/NextDocument")).await;
+        assert_eq!(doc.status, StatusCode::OK, "height {height_units}");
+        assert_eq!(
+            decode("image/png", &doc.body),
+            (834, want_h, 3, 8),
+            "height {height_units}"
+        );
+        assert_eq!(
+            h.get(&format!("{job}/NextDocument")).await.status,
+            StatusCode::NOT_FOUND
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_zero_line_feeder_frame_ends_job_cleanly() {
+    let h = start(Default::default()).await;
+    // 0-line EOF on the very first page -> 409 ScannerAdfEmpty.
+    h.backend.update(|b| {
+        b.adf_pages = 1;
+        b.empty_adf_page = true;
+    });
+    let feeder = Ticket {
+        source: "Feeder",
+        format: "image/png",
+        resolution: 100,
+        ..Default::default()
+    };
+    let job = h.create_job(&feeder.xml()).await;
+    let r = h.get(&format!("{job}/NextDocument")).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert!(r.text().contains("ScannerAdfEmpty"));
+    wait_until(Duration::from_secs(1), || h.backend.open_handles() == 0).await;
+
+    // Normal page 1, then a 0-line EOF frame on page 2 -> 404 (job completed).
+    h.backend.update(|b| {
+        b.adf_pages = 2;
+        b.empty_adf_page = false;
+    });
+    let job = h.create_job(&feeder.xml()).await;
+    assert_eq!(
+        h.get(&format!("{job}/NextDocument")).await.status,
+        StatusCode::OK
+    );
+    h.backend.update(|b| b.empty_adf_page = true);
+    assert_eq!(
+        h.get(&format!("{job}/NextDocument")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let status = h.get("/eSCL/ScannerStatus").await.text();
+    assert!(status.contains("<pwg:JobState>Completed</pwg:JobState>"));
+    assert!(status.contains("<pwg:ImagesCompleted>1</pwg:ImagesCompleted>"));
+    wait_until(Duration::from_secs(1), || h.backend.open_handles() == 0).await;
+}
+
+#[tokio::test]
 async fn scanner_unreachable_mid_scan_aborts_job_and_next_job_works() {
     let h = start(Default::default()).await;
     h.backend.update(|b| b.fail_after_bytes = Some(20_000));

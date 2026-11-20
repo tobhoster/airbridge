@@ -21,11 +21,20 @@ use super::pipe::{CHUNK, ChannelSink, SaneRows};
 use super::ticket::Ticket;
 use super::xml::JobState;
 use crate::backend::{BackendError, FrameFormat, Session};
-use crate::imaging;
+use crate::imaging::{self, Buffered, RowSource};
 use crate::scanner::{self, ColorMode, InputSource};
 
+pub(super) struct PageInfo {
+    pub width: usize,
+    pub height: usize,
+    pub sane_pixels: usize,
+    pub sane_lines: Option<usize>,
+    pub read_lines: usize,
+    pub min_px: Option<u8>,
+}
+
 pub(super) enum Outcome {
-    PageDone(Box<dyn Session>),
+    PageDone(Box<dyn Session>, PageInfo),
     NoDocs,
     ClientGone,
     Failed(String),
@@ -125,25 +134,16 @@ impl ScannerService {
             );
         }
         active.progress.store(self.now_ms(), Ordering::SeqCst);
-        if start_tx.send(Ok(())).is_err() {
-            session.cancel();
-            return Outcome::ClientGone;
-        }
         let gamma = match ticket.page.color {
             ColorMode::Gray8 => self.cfg.gray_gamma,
             ColorMode::Rgb24 => self.cfg.color_gamma,
         };
-        let mut sink = ChannelSink {
-            tx: body_tx,
-            buf: Vec::with_capacity(CHUNK),
-            runtime: &self.runtime,
-            timeout: self.cfg.hang_timeout,
-            closed: false,
-            progress: &active.progress,
-            epoch: self.epoch,
-        };
         // Flatbed pages come out exactly the size of the requested region
-        // (see SaneRows). Feeder pages keep the paper's own length.
+        // (see SaneRows) and stream directly. Feeder pages drain to
+        // SANE_STATUS_EOF first so every side leaves the SANE state machine
+        // clean before the next sane_start(), the sheet's true length wins
+        // over any estimated params.lines, and a 0-line EOF or NoDocs read
+        // finishes the job with 404/409 instead of a broken 200 body.
         let target = (ticket.page.source == InputSource::Platen).then(|| {
             let px = |units: u32| {
                 (f64::from(units) * f64::from(ticket.page.resolution) / scanner::UNITS_PER_INCH)
@@ -152,13 +152,27 @@ impl ScannerService {
             let (_, _, w, h) = ticket.page.region;
             (px(w).max(1), px(h).max(1))
         });
-        let (result, backend_error) = {
+        let make_sink = || ChannelSink {
+            tx: body_tx,
+            buf: Vec::with_capacity(CHUNK),
+            runtime: &self.runtime,
+            timeout: self.cfg.hang_timeout,
+            closed: false,
+            progress: &active.progress,
+            epoch: self.epoch,
+        };
+        let (result, backend_error, info, closed) = if let Some((w, h)) = target {
+            if start_tx.send(Ok(())).is_err() {
+                session.cancel();
+                return Outcome::ClientGone;
+            }
+            let mut sink = make_sink();
             let mut rows = SaneRows::new(
                 session.as_mut(),
                 params,
                 ticket.page.color,
                 gamma,
-                target,
+                Some((w, h)),
                 &active.progress,
                 self.epoch,
             );
@@ -167,17 +181,93 @@ impl ScannerService {
                     use std::io::Write;
                     sink.flush()
                 });
-            (r, rows.error.take())
+            let info = PageInfo {
+                width: w,
+                height: h,
+                sane_pixels: params.pixels_per_line,
+                sane_lines: params.lines,
+                read_lines: rows.read_lines(),
+                min_px: None,
+            };
+            let err = rows.error.take();
+            if let Err(e) = &r
+                && !sink.closed
+            {
+                let msg = err
+                    .as_ref()
+                    .map_or_else(|| e.to_string(), ToString::to_string);
+                sink.fail(&msg);
+            }
+            (r, err, info, sink.closed)
+        } else {
+            let (drained, err, read_lines) = {
+                let mut rows = SaneRows::new(
+                    session.as_mut(),
+                    params,
+                    ticket.page.color,
+                    gamma,
+                    None,
+                    &active.progress,
+                    self.epoch,
+                );
+                let d = Buffered::drain(&mut rows);
+                (d, rows.error.take(), rows.read_lines())
+            };
+            let mut buffered = match drained {
+                Ok(b) if b.row_count() == 0 => {
+                    tracing::info!(
+                        sane_params = ?(params.pixels_per_line, params.lines),
+                        "feeder returned 0 lines before EOF; treating as end of feeder"
+                    );
+                    return fail(start_tx, BackendError::NoDocs);
+                }
+                Ok(b) => b,
+                Err(e) => {
+                    let be = err.unwrap_or_else(|| BackendError::Failed(e.to_string()));
+                    if be != BackendError::NoDocs {
+                        session.cancel();
+                    }
+                    return fail(start_tx, be);
+                }
+            };
+            let info = PageInfo {
+                width: buffered.width(),
+                height: buffered.row_count(),
+                sane_pixels: params.pixels_per_line,
+                sane_lines: params.lines,
+                read_lines,
+                min_px: Some(buffered.min_sample()),
+            };
+            if start_tx.send(Ok(())).is_err() {
+                session.cancel();
+                return Outcome::ClientGone;
+            }
+            let mut sink = make_sink();
+            let r = imaging::encode(
+                ticket.format,
+                &mut buffered,
+                ticket.page.resolution,
+                &mut sink,
+            )
+            .and_then(|()| {
+                use std::io::Write;
+                sink.flush()
+            });
+            if let Err(e) = &r
+                && !sink.closed
+            {
+                sink.fail(&e.to_string());
+            }
+            (r, None, info, sink.closed)
         };
         match result {
-            Ok(()) => Outcome::PageDone(session),
+            Ok(()) => Outcome::PageDone(session, info),
             Err(e) => {
                 session.cancel();
                 let msg = backend_error.map_or_else(|| e.to_string(), |b| b.to_string());
-                if sink.closed {
+                if closed {
                     Outcome::ClientGone
                 } else {
-                    sink.fail(&msg);
                     Outcome::Failed(msg)
                 }
             }
@@ -192,9 +282,18 @@ impl ScannerService {
             job.last_activity = Instant::now();
             let feeder = job.ticket.page.source == InputSource::Feeder;
             match outcome {
-                Outcome::PageDone(session) => {
+                Outcome::PageDone(session, info) => {
                     job.images += 1;
-                    tracing::info!(job = %id, page = job.images, "page delivered");
+                    tracing::info!(
+                        job = %id,
+                        page = job.images,
+                        width = info.width,
+                        height = info.height,
+                        sane_params = ?(info.sane_pixels, info.sane_lines),
+                        read_lines = info.read_lines,
+                        min_px = ?info.min_px,
+                        "page delivered"
+                    );
                     if job.state.is_terminal() {
                         // Cancelled while the last bytes went out: `session` drops (closes) here.
                     } else if feeder {

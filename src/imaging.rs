@@ -54,7 +54,15 @@ impl Buffered {
         let stride = width * channels;
         let mut data = Vec::new();
         let mut row = vec![0u8; stride];
+        let mut rows = 0usize;
         while src.next_row(&mut row)? {
+            rows += 1;
+            if rows > usize::from(u16::MAX) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "page exceeds maximum height",
+                ));
+            }
             data.extend_from_slice(&row);
         }
         Ok(Self {
@@ -63,6 +71,15 @@ impl Buffered {
             data,
             next: 0,
         })
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.data.len() / (self.width * self.channels).max(1)
+    }
+
+    /// Lowest byte sample in the page (255 = pure digital white).
+    pub fn min_sample(&self) -> u8 {
+        self.data.iter().copied().min().unwrap_or(255)
     }
 }
 
@@ -199,6 +216,12 @@ fn encode_png(src: &mut dyn RowSource, dpi: u32, out: &mut dyn Write) -> io::Res
             "page too large",
         ));
     };
+    if w == 0 || h == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("page {w}x{h} is empty"),
+        ));
+    }
     let mut enc = png::Encoder::new(out, w, h);
     enc.set_color(if channels == 1 {
         png::ColorType::Grayscale

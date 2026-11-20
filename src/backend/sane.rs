@@ -3,7 +3,8 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use parking_lot::{Mutex, MutexGuard};
 
@@ -78,8 +79,8 @@ struct Api {
     start: FnStart,
     read: FnRead,
     cancel: FnCancel,
-    // Keeps the function pointers above valid.
-    _lib: libloading::Library,
+    // Keeps the function pointers above valid (`None` in unit tests).
+    _lib: Option<libloading::Library>,
 }
 
 const STATUS_GOOD: c_int = 0;
@@ -134,7 +135,7 @@ impl SaneBackend {
             start: sym!("sane_start"),
             read: sym!("sane_read"),
             cancel: sym!("sane_cancel"),
-            _lib: lib,
+            _lib: Some(lib),
         };
         let backend = Self {
             api: Arc::new(api),
@@ -237,6 +238,7 @@ impl Backend for SaneBackend {
             handles: Arc::clone(&self.handles),
             handle: SendHandle(handle),
             alive: Arc::new(Mutex::new(true)),
+            cancelled: Arc::new(AtomicBool::new(false)),
             options: Vec::new(),
         };
         let mut session = session;
@@ -271,6 +273,7 @@ struct SaneSession {
     handle: SendHandle,
     /// Cleared before close so a late cancel never touches a closed handle.
     alive: Arc<Mutex<bool>>,
+    cancelled: Arc<AtomicBool>,
     /// (option index, descriptor)
     options: Vec<(Word, OptDesc)>,
 }
@@ -447,9 +450,13 @@ impl Session for SaneSession {
     }
 
     fn start(&mut self) -> Result<FrameParams, BackendError> {
+        self.cancelled.store(false, Ordering::SeqCst);
         let _g = self.guard();
         // SAFETY: open handle.
         let status = unsafe { (self.api.start)(self.handle.0) };
+        if status == STATUS_EOF {
+            return Err(BackendError::NoDocs);
+        }
         if status != STATUS_GOOD {
             return Err(status_error(status, "sane_start"));
         }
@@ -474,15 +481,39 @@ impl Session for SaneSession {
     }
 
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, BackendError> {
-        let _g = self.guard();
-        let mut len: Word = 0;
-        let max = Word::try_from(buf.len()).unwrap_or(Word::MAX);
-        // SAFETY: buffer of at least `max` bytes.
-        let status = unsafe { (self.api.read)(self.handle.0, buf.as_mut_ptr(), max, &mut len) };
-        match status {
-            STATUS_GOOD => Ok(len.max(0) as usize),
-            STATUS_EOF => Ok(0),
-            other => Err(status_error(other, "sane_read")),
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut empty_reads = 0u32;
+        loop {
+            if self.cancelled.load(Ordering::SeqCst) {
+                return Err(BackendError::Cancelled);
+            }
+            let mut len: Word = 0;
+            let max = Word::try_from(buf.len()).unwrap_or(Word::MAX);
+            let status = {
+                let _g = self.guard();
+                // SAFETY: buffer of at least `max` bytes.
+                unsafe { (self.api.read)(self.handle.0, buf.as_mut_ptr(), max, &mut len) }
+            };
+            match status {
+                STATUS_GOOD if len > 0 => return Ok(len as usize),
+                STATUS_GOOD => {
+                    // SANE 1.0 §4.3.10: SANE_STATUS_GOOD with len == 0 is not
+                    // end-of-frame (only SANE_STATUS_EOF is). Network backends
+                    // like brscan4 can return 0 bytes while processing framing;
+                    // retry after releasing the lock so cancel still runs.
+                    empty_reads = empty_reads.saturating_add(1);
+                    if empty_reads == 1 {
+                        tracing::debug!("sane_read returned GOOD with 0 bytes; retrying");
+                    }
+                    if empty_reads > 4 {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                STATUS_EOF => return Ok(0),
+                other => return Err(status_error(other, "sane_read")),
+            }
         }
     }
 
@@ -490,7 +521,9 @@ impl Session for SaneSession {
         let api = Arc::clone(&self.api);
         let handle = self.handle;
         let alive = Arc::clone(&self.alive);
+        let cancelled = Arc::clone(&self.cancelled);
         Arc::new(move || {
+            cancelled.store(true, Ordering::SeqCst);
             let alive = alive.lock();
             if *alive {
                 // SAFETY: sane_cancel is allowed from any thread; `alive`
@@ -501,6 +534,7 @@ impl Session for SaneSession {
     }
 
     fn cancel(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
         // SAFETY: open handle.
         unsafe { (self.api.cancel)(self.handle.0) };
     }
@@ -519,5 +553,141 @@ impl Drop for SaneSession {
             }
         }
         self.handles.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct StubState {
+        start_statuses: VecDeque<c_int>,
+        reads: VecDeque<(c_int, Vec<u8>)>,
+    }
+
+    unsafe extern "C" fn stub_init(_: *mut Word, _: *const c_void) -> c_int {
+        STATUS_GOOD
+    }
+    unsafe extern "C" fn stub_exit() {}
+    unsafe extern "C" fn stub_get_devices(_: *mut *const *const RawDevice, _: Word) -> c_int {
+        STATUS_GOOD
+    }
+    unsafe extern "C" fn stub_open(_: *const c_char, _: *mut Handle) -> c_int {
+        STATUS_GOOD
+    }
+    unsafe extern "C" fn stub_close(_: Handle) {}
+    unsafe extern "C" fn stub_get_option(_: Handle, _: Word) -> *const RawOptionDescriptor {
+        std::ptr::null()
+    }
+    unsafe extern "C" fn stub_control(
+        _: Handle,
+        _: Word,
+        _: c_int,
+        _: *mut c_void,
+        _: *mut Word,
+    ) -> c_int {
+        STATUS_GOOD
+    }
+    unsafe extern "C" fn stub_get_parameters(_: Handle, p: *mut RawParameters) -> c_int {
+        // SAFETY: caller provides a valid out pointer.
+        let p = unsafe { &mut *p };
+        *p = RawParameters {
+            format: 0,
+            last_frame: 1,
+            bytes_per_line: 4,
+            pixels_per_line: 4,
+            lines: -1,
+            depth: 8,
+        };
+        STATUS_GOOD
+    }
+    unsafe extern "C" fn stub_start(h: Handle) -> c_int {
+        // SAFETY: h points to a Mutex<StubState> owned by the test.
+        let st = unsafe { &*(h as *const Mutex<StubState>) };
+        st.lock().start_statuses.pop_front().unwrap_or(STATUS_GOOD)
+    }
+    unsafe extern "C" fn stub_read(h: Handle, buf: *mut u8, max: Word, len: *mut Word) -> c_int {
+        // SAFETY: h points to a Mutex<StubState> owned by the test.
+        let st = unsafe { &*(h as *const Mutex<StubState>) };
+        let Some((status, data)) = st.lock().reads.pop_front() else {
+            // SAFETY: caller provides a valid out pointer.
+            unsafe { *len = 0 };
+            return STATUS_EOF;
+        };
+        let n = data.len().min(max.max(0) as usize);
+        if n > 0 {
+            // SAFETY: buf has at least `max` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buf, n) };
+        }
+        // SAFETY: caller provides a valid out pointer.
+        unsafe { *len = n as Word };
+        status
+    }
+    unsafe extern "C" fn stub_cancel(_: Handle) {}
+
+    fn stub_session(state: &Mutex<StubState>) -> SaneSession {
+        let api = Arc::new(Api {
+            init: stub_init,
+            exit: stub_exit,
+            get_devices: stub_get_devices,
+            open: stub_open,
+            close: stub_close,
+            get_option: stub_get_option,
+            control: stub_control,
+            get_parameters: stub_get_parameters,
+            start: stub_start,
+            read: stub_read,
+            cancel: stub_cancel,
+            _lib: None,
+        });
+        let handles = Arc::new(AtomicUsize::new(1));
+        SaneSession {
+            api,
+            lock: Arc::new(Mutex::new(())),
+            handles,
+            handle: SendHandle((state as *const Mutex<StubState>) as Handle),
+            alive: Arc::new(Mutex::new(true)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            options: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn sane_read_retries_good_with_zero_bytes_and_only_eof_ends_frame() {
+        let state = Mutex::new(StubState {
+            start_statuses: VecDeque::from([STATUS_GOOD, STATUS_EOF]),
+            reads: VecDeque::from([
+                (STATUS_GOOD, vec![]),
+                (STATUS_GOOD, vec![]),
+                (STATUS_GOOD, vec![10, 20, 30, 40]),
+                (STATUS_GOOD, vec![]),
+                (STATUS_EOF, vec![]),
+            ]),
+        });
+        let mut s = stub_session(&state);
+        assert!(s.start().is_ok());
+        let mut buf = [0u8; 8];
+        assert_eq!(s.read(&mut buf).unwrap(), 4);
+        assert_eq!(&buf[..4], &[10, 20, 30, 40]);
+        assert_eq!(s.read(&mut buf).unwrap(), 0);
+        // STATUS_EOF from sane_start maps to NoDocs (end of feeder batch).
+        assert_eq!(s.start().unwrap_err(), BackendError::NoDocs);
+    }
+
+    #[test]
+    fn sane_read_stops_zero_byte_loop_when_cancelled() {
+        let state = Mutex::new(StubState {
+            start_statuses: VecDeque::from([STATUS_GOOD]),
+            reads: std::iter::repeat_with(|| (STATUS_GOOD, Vec::new()))
+                .take(64)
+                .collect(),
+        });
+        let mut s = stub_session(&state);
+        assert!(s.start().is_ok());
+        let cancel = s.cancel_handle();
+        cancel();
+        let mut buf = [0u8; 8];
+        assert_eq!(s.read(&mut buf).unwrap_err(), BackendError::Cancelled);
     }
 }

@@ -40,8 +40,19 @@ pub struct Behavior {
     pub read_delay: Duration,
     /// Deliver at most this many lines (brscan4 clips the flatbed to ~291 mm).
     pub clip_lines: Option<usize>,
+    /// Override the actual number of lines streamed before EOF while keeping
+    /// the declared `params.lines` derived from `br-y` (tests both sheets
+    /// shorter than `br-y` and drivers that stream past an estimated `lines`).
+    pub actual_lines: Option<usize>,
     /// Add this to the delivered width (brscan4 rounds widths up or down).
     pub width_delta: isize,
+    /// If true, `start()` checks that the previous page's `read()` returned
+    /// `Ok(0)` (SANE_STATUS_EOF); calling `start()` early records a violation
+    /// and delivers a blank page instead of advancing.
+    pub require_eof_before_next_start: bool,
+    /// Return a 0-line empty frame (`start()` succeeds, first `read()` returns
+    /// `Ok(0)`) for the next feeder `start()`.
+    pub empty_adf_page: bool,
 }
 
 struct Shared {
@@ -55,6 +66,8 @@ struct Shared {
     wake: Condvar,
     /// The `source` value of every `start`, oldest first.
     started: Mutex<Vec<String>>,
+    /// Number of `start()` calls made before the previous page reached EOF.
+    eof_violations: AtomicUsize,
 }
 
 #[derive(Clone)]
@@ -74,6 +87,7 @@ impl FakeBackend {
                 released: Mutex::new(false),
                 wake: Condvar::new(),
                 started: Mutex::new(Vec::new()),
+                eof_violations: AtomicUsize::new(0),
             }),
             devices_override: Arc::new(Mutex::new(None)),
         }
@@ -106,6 +120,10 @@ impl FakeBackend {
     /// The SANE `source` each page was started with.
     pub fn started_sources(&self) -> Vec<String> {
         self.shared.started.lock().clone()
+    }
+
+    pub fn eof_violations(&self) -> usize {
+        self.shared.eof_violations.load(Ordering::SeqCst)
     }
 
     pub fn release_wedged(&self) {
@@ -172,6 +190,8 @@ struct Page {
     params: FrameParams,
     produced: usize,
     total: usize,
+    eof_returned: bool,
+    blank: bool,
 }
 
 struct FakeSession {
@@ -210,6 +230,9 @@ impl FakeSession {
     }
 
     fn byte_at(&self, page: &Page, offset: usize) -> u8 {
+        if page.blank {
+            return 255;
+        }
         let p = page.params;
         let line = offset / p.bytes_per_line;
         let col = offset % p.bytes_per_line;
@@ -264,7 +287,13 @@ impl Session for FakeSession {
         }
         let source = self.string("source");
         self.shared.started.lock().push(source.clone());
-        if source.contains("Document Feeder") {
+        let eof_violation = behavior.require_eof_before_next_start
+            && self.page.as_ref().is_some_and(|p| !p.eof_returned);
+        if eof_violation {
+            self.shared.eof_violations.fetch_add(1, Ordering::SeqCst);
+        }
+        let feeder = source.contains("Document Feeder");
+        if feeder && !eof_violation {
             let mut b = self.shared.behavior.lock();
             if b.adf_pages == 0 {
                 return Err(BackendError::NoDocs);
@@ -303,10 +332,17 @@ impl Session for FakeSession {
             },
             depth,
         };
+        let actual_h = if feeder && behavior.empty_adf_page {
+            0
+        } else {
+            behavior.actual_lines.unwrap_or(h)
+        };
         self.page = Some(Page {
             params,
             produced: 0,
-            total: bytes_per_line * h,
+            total: bytes_per_line * actual_h,
+            eof_returned: false,
+            blank: eof_violation,
         });
         Ok(params)
     }
@@ -362,6 +398,9 @@ impl Session for FakeSession {
         }
         if let Some(page) = self.page.as_mut() {
             page.produced += n;
+            if n == 0 {
+                page.eof_returned = true;
+            }
         }
         Ok(n)
     }

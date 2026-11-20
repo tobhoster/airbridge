@@ -219,6 +219,7 @@ impl ScannerService {
     /// `client` (peer address and user agent) only goes to the log, so an
     /// unexpected scan can be traced to the machine that asked for it.
     pub fn create_job(&self, body: &[u8], client: &str) -> Result<Uuid, CreateError> {
+        tracing::debug!(client, xml = %String::from_utf8_lossy(body), "raw ScanSettings");
         let raw = ticket::parse(body)?;
         let ticket = ticket::validate(&raw, &self.profile)?;
         self.purge();

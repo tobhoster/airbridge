@@ -97,7 +97,8 @@ pub struct SaneRows<'a> {
     lines: usize,
     /// Rows handed out (differs from `lines` once padding starts).
     out_lines: usize,
-    exhausted: bool,
+    /// True once `session.read()` returned `Ok(0)` (`SANE_STATUS_EOF`).
+    eof: bool,
     target: Option<(usize, usize)>,
     progress: &'a AtomicU64,
     epoch: Instant,
@@ -134,7 +135,7 @@ impl<'a> SaneRows<'a> {
             lut: imaging::gamma_table(gamma),
             lines: 0,
             out_lines: 0,
-            exhausted: false,
+            eof: false,
             target,
             progress,
             epoch,
@@ -142,17 +143,29 @@ impl<'a> SaneRows<'a> {
         }
     }
 
+    pub fn read_lines(&self) -> usize {
+        self.lines
+    }
+
     /// Read one source line into `raw`; false at the end of the frame.
     fn read_line(&mut self) -> io::Result<bool> {
-        if self.exhausted || self.params.lines.is_some_and(|l| self.lines >= l) {
-            self.exhausted = true;
+        if self.eof {
+            return Ok(false);
+        }
+        // On a fixed-target (flatbed) page, stop at the backend's declared
+        // line count (the session closes right after). On a feeder page the
+        // session stays open for the next side/sheet, so always read until
+        // SANE_STATUS_EOF: that obeys SANE 1.0 §4.4 before the next
+        // sane_start() and delivers the sheet's true length even when
+        // params.lines is an estimate.
+        if self.target.is_some() && self.params.lines.is_some_and(|l| self.lines >= l) {
             return Ok(false);
         }
         let mut filled = 0;
         while filled < self.raw.len() {
             match self.session.read(&mut self.raw[filled..]) {
                 Ok(0) => {
-                    self.exhausted = true;
+                    self.eof = true;
                     return Ok(false);
                 }
                 Ok(n) => {
@@ -190,7 +203,7 @@ impl RowSource for SaneRows<'_> {
         self.target.map_or(self.params.pixels_per_line, |(w, _)| w)
     }
     fn height(&self) -> Option<usize> {
-        self.target.map_or(self.params.lines, |(_, h)| Some(h))
+        self.target.map(|(_, h)| h)
     }
     fn channels(&self) -> usize {
         self.want.channels()

@@ -24,7 +24,19 @@ fn mask(xml: &str, tags: &[&str]) -> String {
 }
 
 fn normalize_caps(xml: &str) -> String {
-    mask(xml, &["scan:UUID", "scan:AdminURI", "scan:IconURI"])
+    // Mask host/id-dependent fields plus MaxWidth/MaxPhysicalWidth: airbridge
+    // widens brscan4's 211.9 mm (2503) to 8.5 in (2550) so macOS Image Capture
+    // offers US Letter and US Legal instead of falling back to A4.
+    mask(
+        xml,
+        &[
+            "scan:UUID",
+            "scan:AdminURI",
+            "scan:IconURI",
+            "scan:MaxWidth",
+            "scan:MaxPhysicalWidth",
+        ],
+    )
 }
 
 fn normalize_status(xml: &str) -> String {
@@ -48,7 +60,8 @@ async fn capabilities_match_airsane_golden() {
         "<scan:ColorMode>RGB24</scan:ColorMode>",
         "<scan:XResolution>100</scan:XResolution>",
         "<scan:XResolution>9600</scan:XResolution>",
-        "<scan:MaxWidth>2503</scan:MaxWidth>",
+        "<scan:MaxWidth>2550</scan:MaxWidth>",
+        "<scan:MaxPhysicalWidth>2550</scan:MaxPhysicalWidth>",
         "<scan:MaxHeight>4200</scan:MaxHeight>",
     ] {
         assert!(t.contains(needle), "{needle}");

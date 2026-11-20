@@ -6,6 +6,15 @@ use crate::backend::{Constraint, DeviceInfo, OptDesc, OptType, OptValue, Session
 pub const MM_PER_INCH: f64 = 25.4;
 /// eSCL geometry unit: 1/300 inch.
 pub const UNITS_PER_INCH: f64 = 300.0;
+/// US Letter and US Legal width in eSCL units (8.5 in × 300).
+const LETTER_WIDTH: u32 = 2550;
+/// Strictly above ISO A4 width (210 mm ≈ 2480.3 units, with rounding slack).
+/// Scanners reporting a SANE max width between here and `LETTER_WIDTH` —
+/// notably brscan4's 211.9 mm (2503), which is 8.5 in minus 2 mm unprintable
+/// edge margins — physically take Letter/Legal paper. Advertising 2503 makes
+/// macOS Image Capture drop US Letter and US Legal from its feeder sizes and
+/// fall back to A4 (297 mm: too long for Letter, cuts off Legal).
+const ABOVE_A4_WIDTH: u32 = 2485;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InputSource {
@@ -203,12 +212,17 @@ impl Profile {
                 .find(|r| *r >= 300)
                 .unwrap_or(resolutions[0]),
         );
-        let (max_width, max_height, geometry_unit) = match (br("br-x"), br("br-y")) {
+        let (raw_width, max_height, geometry_unit) = match (br("br-x"), br("br-y")) {
             (Some((x, ux)), Some((y, uy))) => {
                 (to_units(x, ux, ref_dpi), to_units(y, uy, ref_dpi), ux)
             }
             // No geometry options: assume US Letter.
-            _ => (2550, 3300, Unit::None),
+            _ => (LETTER_WIDTH, 3300, Unit::None),
+        };
+        let max_width = if (ABOVE_A4_WIDTH..LETTER_WIDTH).contains(&raw_width) {
+            LETTER_WIDTH
+        } else {
+            raw_width
         };
         Some(Self {
             device,
@@ -287,16 +301,19 @@ pub fn apply(
         (InputSource::Feeder, false) => profile.feeder.clone().flatten(),
         (InputSource::Feeder, true) => profile.adf_duplex.clone(),
     };
-    if let Some(source) = source {
-        session.set("source", &OptValue::Str(source))?;
+    if let Some(source) = &source {
+        session.set("source", &OptValue::Str(source.clone()))?;
     }
-    if let Some(mode) = profile.sane_mode(req.color) {
+    let mode = profile.sane_mode(req.color);
+    if let Some(mode) = mode {
         session.set("mode", &OptValue::Str(mode.to_owned()))?;
     }
     let opts = session.options();
     if number_option(&opts, "resolution") {
         session.set("resolution", &OptValue::Number(f64::from(req.resolution)))?;
     }
+    // Reload after setting resolution in case pixel-unit geometry ranges changed.
+    let opts = session.options();
     let (x, y, w, h) = req.region;
     let conv = |units: u32| -> f64 {
         let inches = f64::from(units) / UNITS_PER_INCH;
@@ -305,15 +322,43 @@ pub fn apply(
             _ => inches * MM_PER_INCH,
         }
     };
-    let clamp = |name: &str, v: f64| match find(&opts, name).map(|o| &o.constraint) {
-        Some(Constraint::Range { min, max, .. }) => v.clamp(*min, *max),
-        _ => v,
+    let range = |name: &str| match find(&opts, name).map(|o| &o.constraint) {
+        Some(Constraint::Range { min, max, quant }) => Some((*min, *max, *quant)),
+        _ => None,
     };
-    for (name, value) in [("tl-x", x), ("tl-y", y), ("br-x", x + w), ("br-y", y + h)] {
-        if number_option(&opts, name) {
-            session.set(name, &OptValue::Number(clamp(name, conv(value))))?;
+    let mut set_axis = |tl: &str, br: &str, start: u32, end: u32| -> Result<(f64, f64), _> {
+        let mut hi = conv(end);
+        if let Some((min, max, _)) = range(br) {
+            hi = hi.clamp(min, max);
         }
-    }
+        let mut lo = conv(start);
+        if let Some((min, max, quant)) = range(tl) {
+            lo = lo.clamp(min, max);
+            if lo >= hi && max > min {
+                let step = if quant > 0.0 { quant } else { 0.1 };
+                lo = (hi - step).max(min);
+            }
+        }
+        if number_option(&opts, tl) {
+            session.set(tl, &OptValue::Number(lo))?;
+        }
+        if number_option(&opts, br) {
+            session.set(br, &OptValue::Number(hi))?;
+        }
+        Ok((lo, hi))
+    };
+    let (tl_x, br_x) = set_axis("tl-x", "br-x", x, x + w)?;
+    let (tl_y, br_y) = set_axis("tl-y", "br-y", y, y + h)?;
+    tracing::debug!(
+        ?source,
+        ?mode,
+        dpi = req.resolution,
+        tl_x,
+        tl_y,
+        br_x,
+        br_y,
+        "applied SANE options"
+    );
     Ok(())
 }
 
@@ -401,5 +446,85 @@ mod tests {
         // A simplex-only feeder (the DCP-L2540DW) has no duplex.
         let p = profile_with_sources(&["FlatBed", "Automatic Document Feeder(left aligned)"]);
         assert!(!p.duplex());
+    }
+
+    fn profile_with_size(w_mm: f64, h_mm: f64) -> Profile {
+        let range = |max: f64| Constraint::Range {
+            min: 0.0,
+            max,
+            quant: 0.1,
+        };
+        let opt = |name: &str, ty, unit, constraint| OptDesc {
+            name: name.to_owned(),
+            ty,
+            unit,
+            constraint,
+            active: true,
+            settable: true,
+        };
+        let device = DeviceInfo {
+            name: "test:0".to_owned(),
+            vendor: String::new(),
+            model: String::new(),
+            kind: String::new(),
+        };
+        let opts = [
+            opt(
+                "mode",
+                OptType::String,
+                Unit::None,
+                Constraint::Strings(s(&["True Gray", "24bit Color[Fast]"])),
+            ),
+            opt("tl-x", OptType::Fixed, Unit::Mm, range(w_mm)),
+            opt("tl-y", OptType::Fixed, Unit::Mm, range(h_mm)),
+            opt("br-x", OptType::Fixed, Unit::Mm, range(w_mm)),
+            opt("br-y", OptType::Fixed, Unit::Mm, range(h_mm)),
+        ];
+        Profile::from_options(device, &opts).unwrap()
+    }
+
+    #[test]
+    fn brother_width_snaps_to_letter_but_a4_and_a3_stay_exact() {
+        // brscan4 reports 211.9 mm (2503 units) for 8.5 in scanners (2 mm margins).
+        assert_eq!(profile_with_size(211.9, 355.6).max_width, 2550);
+        assert_eq!(profile_with_size(211.9, 355.6).max_height, 4200);
+        // Slightly wider sensor margin (215.0 mm = 2539) also snaps to 8.5 in.
+        assert_eq!(profile_with_size(215.0, 297.0).max_width, 2550);
+        // True A4-only (210 mm = 2480) stays A4.
+        assert_eq!(profile_with_size(210.0, 297.0).max_width, 2480);
+        // Wider beds (A3 = 297 mm) stay unchanged.
+        assert_eq!(profile_with_size(297.0, 420.0).max_width, 3508);
+    }
+
+    #[test]
+    fn apply_clamps_letter_legal_and_right_margin_crops() {
+        use crate::backend::Backend;
+        use crate::backend::fake::{FakeBackend, FakeDevice};
+
+        let dev = FakeDevice::brother_duplex_adf("fake:mfc", "MFC-9340CDW");
+        let profile = Profile::from_options(dev.info.clone(), &dev.options).unwrap();
+        assert_eq!((profile.max_width, profile.max_height), (2550, 4200));
+
+        let backend = FakeBackend::new(vec![dev]);
+        let mut session = backend.open("fake:mfc").unwrap();
+        // Full US Legal fits and clamps br-x cleanly to 211.9 mm.
+        let legal = PageRequest {
+            source: InputSource::Feeder,
+            duplex: true,
+            color: ColorMode::Rgb24,
+            resolution: 300,
+            region: (0, 0, 2550, 4200),
+        };
+        apply(&profile, session.as_mut(), &legal).unwrap();
+
+        // Tiny crop inside the 4 mm right optical margin still yields tl-x < br-x.
+        let margin_crop = PageRequest {
+            source: InputSource::Platen,
+            duplex: false,
+            color: ColorMode::Rgb24,
+            resolution: 300,
+            region: (2510, 0, 40, 300),
+        };
+        apply(&profile, session.as_mut(), &margin_crop).unwrap();
     }
 }
