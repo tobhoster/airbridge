@@ -32,11 +32,10 @@ pub trait AddrSource: Send + Sync + 'static {
 }
 
 /// Interface names that are never a LAN: containers, VPNs, overlays.
-const VIRTUAL_PREFIXES: [&str; 14] = [
+const VIRTUAL_PREFIXES: [&str; 13] = [
     "lo",
     "docker",
     "veth",
-    "br-",
     "cni",
     "flannel",
     "cali",
@@ -48,9 +47,21 @@ const VIRTUAL_PREFIXES: [&str; 14] = [
     "kube",
     "podman",
 ];
+/// Docker names a bridge network `br-` plus the first 12 hex digits of the
+/// network id; host bridges such as `br-lan` are LANs.
+const DOCKER_BRIDGE_PREFIX: &str = "br-";
+const DOCKER_NETWORK_ID_LEN: usize = 12;
 
 pub fn is_virtual(iface: &str) -> bool {
-    VIRTUAL_PREFIXES.iter().any(|p| iface.starts_with(p)) || iface == "tel0"
+    VIRTUAL_PREFIXES.iter().any(|p| iface.starts_with(p))
+        || iface == "tel0"
+        || is_docker_bridge(iface)
+}
+
+fn is_docker_bridge(iface: &str) -> bool {
+    iface.strip_prefix(DOCKER_BRIDGE_PREFIX).is_some_and(|id| {
+        id.len() == DOCKER_NETWORK_ID_LEN && id.bytes().all(|b| b.is_ascii_hexdigit())
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,5 +338,56 @@ mod tests {
         // No default route at all (isolated LAN): every physical interface.
         let got = select(&all, &[], &Selection::Auto);
         assert_eq!(got, vec![a("wlo1", "192.168.68.70")]);
+    }
+
+    #[test]
+    fn host_bridges_are_lan_interfaces_but_docker_bridges_are_not() {
+        for lan in [
+            "br-lan",
+            "br-iot",
+            "br-vlan8",
+            "br0",
+            "br-0123456789a",
+            "br-0123456789abc",
+            "br-0123456789xy",
+        ] {
+            assert!(!is_virtual(lan), "{lan}");
+        }
+        for docker in [
+            "br-0123456789ab",
+            "br-ABCDEF012345",
+            "docker0",
+            "veth1a2b3c",
+        ] {
+            assert!(is_virtual(docker), "{docker}");
+        }
+    }
+
+    #[test]
+    fn auto_mode_browses_and_serves_a_host_bridge_but_not_docker_bridges() {
+        let all = vec![
+            a("br-lan", "10.0.0.5"),
+            a("br-0123456789ab", "172.18.0.1"),
+            a("docker0", "172.17.0.1"),
+        ];
+        assert_eq!(
+            browse_ifaces(&all, &Selection::Auto),
+            vec!["br-lan".to_owned()]
+        );
+        assert_eq!(
+            select(&all, &["br-lan".into()], &Selection::Auto),
+            vec![a("br-lan", "10.0.0.5")]
+        );
+        // A virtual-only default route falls back to every non-virtual interface.
+        assert_eq!(
+            select(&all, &["br-0123456789ab".into()], &Selection::Auto),
+            vec![a("br-lan", "10.0.0.5")]
+        );
+        let docker_only = vec![
+            a("br-0123456789ab", "172.18.0.1"),
+            a("docker0", "172.17.0.1"),
+        ];
+        assert!(select(&docker_only, &["br-0123456789ab".into()], &Selection::Auto).is_empty());
+        assert!(select(&docker_only, &[], &Selection::Auto).is_empty());
     }
 }

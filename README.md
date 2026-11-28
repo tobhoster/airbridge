@@ -93,6 +93,8 @@ Build arguments: `BRSCAN4=1` puts brscan4 in the image, `runtime` downloads it o
 - **brscan4 crashes without `/etc/protocols`** (slim images). The image installs `netbase`.
 - **Dell and other rebadged Brothers** need the Brother model name. The Dell MFP E514dw → DCP-L2540DW mapping is built in.
 - **Brother models that brscan4 doesn't know are skipped.** airbridge checks the model against brscan4's own list (402 models in 0.4.11) and logs `brscan4 does not support <model>`. Check yours with `docker compose exec airbridge sh -c "grep -h '\"MFC-9340CDW\"' /opt/brother/scanner/brscan4/models4/*.ini"`; no output means brscan4 can't drive it.
+- **Brother MFPs that announce no `_scanner._tcp`** (e.g. some MFC-9340CDW firmware) are found through their printer announcement when it carries `Scan=T`; the model comes from `usb_MDL` or the printer's name.
+- **Bridge interfaces.** In `auto` mode, host bridges such as `br-lan` count as LAN interfaces; Docker's own bridges (`br-` plus 12 hex digits, `docker0`) don't.
 - **Printers on DHCP move.** airbridge tracks devices by mDNS name, so a new IP is picked up automatically.
 - **Printers without a model driver** get a generic one for a language they announce: PostScript, else PCL 6, else PCL 5. Brother's colour lasers (e.g. the MFC-9340CDW) have no driver in the image and print through the generic PCL 6 one. A printer that speaks none of these shows `no CUPS driver matches` on the status page.
 - **Another mDNS responder that keeps UDP port 5353 to itself** stops airbridge from finding or announcing anything. TrueNAS does this: it runs avahi-daemon with `disallow-other-stacks=yes`. airbridge then exits with `UDP port 5353 is held exclusively by another mDNS responder`. Run airbridge on another host or VM, or untick mDNS in TrueNAS under Network → Global Configuration (TrueNAS then stops announcing itself, e.g. for Time Machine). A plain avahi-daemon (`disallow-other-stacks=no`, the default) shares the port and is fine.
@@ -103,7 +105,7 @@ If nothing shows up, check these in order:
 
 1. **Status page.** `http://<host>:8090/` lists every device airbridge saw but didn't bridge, and why.
 2. **Log.** airbridge logs each discovery decision. If nothing has been found 30 s after startup, it warns and names the interfaces it is browsing. To see every mDNS service it hears, set `RUST_LOG=info,airbridge=debug` and restart.
-3. **Is the device announcing?** On the host, `avahi-browse -rt _scanner._tcp` lists Brother scanners and `avahi-browse -rt _ipp._tcp` lists printers. If the device isn't listed there, airbridge can't see it either.
+3. **Is the device announcing?** On the host, `avahi-browse -rt _scanner._tcp` lists Brother scanners and `avahi-browse -rt _ipp._tcp` lists printers (a Brother MFP without `_scanner._tcp` is still bridged for scanning if its printer entry shows `Scan=T`). If the device isn't listed there, airbridge can't see it either.
 4. **Interfaces.** The log line `mDNS: browsing on these interfaces` shows where airbridge looks for devices. The `listening` lines show where Macs can reach it. If either is missing an interface you need, list your interfaces explicitly, e.g. `AIRBRIDGE_INTERFACES=eth0,eth1`.
 
 Still stuck? [Open an issue](https://github.com/tobhoster/airbridge/issues/new/choose); questions are welcome. The form asks for the outputs above.

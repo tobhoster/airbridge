@@ -81,8 +81,63 @@ pub fn announce_dell(net: &FakeNet, ip: Ipv4Addr) {
     );
 }
 
+pub const MFC_HOST: &str = "BRN3C2AF4000001.local.";
+
+/// The Brother MFC-9340CDW's printer services only (no `_scanner._tcp`);
+/// `scan` is the `Scan` TXT value of `_ipp._tcp`, `None` omits the key.
+pub fn announce_mfc_printer_services(net: &FakeNet, addrs: Vec<IpAddr>, scan: Option<&str>) {
+    let mut ipp = vec![
+        ("ty", "Brother MFC-9340CDW"),
+        ("rp", "ipp/print"),
+        ("usb_MFG", "Brother"),
+        ("usb_MDL", "MFC-9340CDW"),
+        ("usb_CMD", "PJL,PCL,PCLXL"),
+        ("Color", "T"),
+    ];
+    if let Some(scan) = scan {
+        ipp.push(("Scan", scan));
+    }
+    net.announce(
+        MFC_HOST,
+        spec("Brother MFC-9340CDW", "_ipp._tcp", 631, &ipp),
+        addrs.clone(),
+    );
+    net.announce(
+        MFC_HOST,
+        spec(
+            "Brother MFC-9340CDW",
+            "_pdl-datastream._tcp",
+            9100,
+            &[
+                ("ty", "Brother MFC-9340CDW"),
+                ("usb_MFG", "Brother"),
+                ("usb_MDL", "MFC-9340CDW"),
+                ("Scan", scan.unwrap_or("F")),
+            ],
+        ),
+        addrs,
+    );
+}
+
+/// A `_scanner._tcp` service for the MFC with the given TXT pairs.
+pub fn announce_mfc_scanner_service(net: &FakeNet, addrs: Vec<IpAddr>, txt: &[(&str, &str)]) {
+    net.announce(
+        MFC_HOST,
+        spec("Brother MFC-9340CDW", "_scanner._tcp", 54921, txt),
+        addrs,
+    );
+}
+
+/// The MFC as brother4 lists it, named after its mDNS host label.
+pub fn mfc_brother4() -> Vec<FakeDevice> {
+    let mut dev = FakeDevice::brother_duplex_adf("brother4:net1;dev0", "BRN3C2AF4000001");
+    dev.info.kind = "MFC-9340CDW".into();
+    vec![dev]
+}
+
 /// A stand-in for brscan4's `brsaneconfig4` with its real quirks: exit code
-/// 0 always, an existing name is "already registered" and keeps its old IP.
+/// 0 always, an existing name is "already registered" and keeps its old IP,
+/// a name outside `[A-Za-z0-9_-]` prints "Invalid name" and registers nothing.
 pub struct FakeBrscan {
     dir: PathBuf,
 }
@@ -96,7 +151,8 @@ impl FakeBrscan {
         std::fs::create_dir_all(dir.join("models4")).unwrap();
         std::fs::write(
             dir.join("models4/ext_11.ini"),
-            "[Support Model]\n0x0328,213,2,\"DCP-L2540DW\",133,4\n",
+            "[Support Model]\n0x0328,213,2,\"DCP-L2540DW\",133,4\n\
+             0x02b0,117,1,\"MFC-9340CDW\",133,4\n0x0400,1,1,\"ADS-2600We\",133,4\n",
         )
         .unwrap();
         std::fs::write(dir.join("brsanenetdevice4.cfg"), "").unwrap();
@@ -105,6 +161,7 @@ cfg="$(dirname "$0")/brsanenetdevice4.cfg"
 echo "$*" >> "$(dirname "$0")/calls.log"
 case "$1" in
   -a) name=${2#name=}; model=${3#model=}; ip=${4#ip=}
+      case "$name" in ""|*[!A-Za-z0-9_-]*) echo "Invalid name"; exit 0 ;; esac
       if grep -q "^DEVICE=$name ," "$cfg"; then echo "\"$name\" is already registered."; exit 0; fi
       echo "DEVICE=$name , \"$model\" , 0x4f9:0x328 , IP-ADDRESS=$ip " >> "$cfg" ;;
   -r) awk -v n="$2" 'BEGIN{d=0} index($0, "DEVICE=" n " ,")==1 && !d {d=1; next} {print}' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg" ;;

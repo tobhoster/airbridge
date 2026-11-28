@@ -50,9 +50,9 @@ impl Shared {
         };
         let plan = {
             let reg = self.registry.lock();
-            let brscan = self.deps.brscan.clone();
-            discovery::plan(&reg, &dcfg, &move |m| {
-                brscan.as_ref().is_some_and(|b| b.supported(m))
+            let brscan = self.deps.brscan.as_deref();
+            discovery::plan(&reg, &dcfg, &|m| {
+                brscan.and_then(|b| b.listed_model(m)).map(str::to_owned)
             })
         };
         self.log_plan(&plan);
