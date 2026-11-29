@@ -6,7 +6,7 @@
 # The image holds no Brother code. On amd64, the first start downloads
 # Brother's brscan4 driver from Brother, checks its SHA-256 and keeps it in
 # the `airbridge-data` volume. To build the image yourself instead, see the
-# README ("Build it yourself").
+# README ("Build the image yourself").
 services:
   airbridge:
     image: ghcr.io/tobhoster/airbridge:latest
@@ -14,7 +14,7 @@ services:
     restart: unless-stopped
     volumes:
       - airbridge-data:/var/lib/airbridge
-    # Optional settings, see README "Configuration":
+    # Optional settings, see README "Settings":
     # environment:
     #   AIRBRIDGE_NO_PRINT: "MYPRINTER"
     #   AIRBRIDGE_LOCATION: "Office"
